@@ -24,6 +24,9 @@ type Cursor struct {
 	stack  []elemRef
 }
 
+// BucketLeafFlag marks a leaf element as a nested bucket.
+const BucketLeafFlag = uint32(common.BucketLeafFlag)
+
 // Bucket returns the bucket that this cursor was created from.
 func (c *Cursor) Bucket() *Bucket {
 	return c.bucket
@@ -34,11 +37,16 @@ func (c *Cursor) Bucket() *Bucket {
 // The returned key and value are only valid for the life of the transaction.
 func (c *Cursor) First() (key []byte, value []byte) {
 	common.Assert(c.bucket.tx.db != nil, "tx closed")
-	k, v, flags := c.first()
-	if (flags & uint32(common.BucketLeafFlag)) != 0 {
-		return k, nil
-	}
+	k, v, _ := c.first()
 	return k, v
+}
+
+// FirstWithFlags is like First but also returns the element flags.
+// Bucket elements still have a nil value; inspect flags to distinguish them
+// from ordinary keys with empty values.
+func (c *Cursor) FirstWithFlags() (key []byte, value []byte, flags uint32) {
+	common.Assert(c.bucket.tx.db != nil, "tx closed")
+	return c.first()
 }
 
 func (c *Cursor) first() (key []byte, value []byte, flags uint32) {
@@ -54,9 +62,7 @@ func (c *Cursor) first() (key []byte, value []byte, flags uint32) {
 	}
 
 	k, v, flags := c.keyValue()
-	if (flags & uint32(common.BucketLeafFlag)) != 0 {
-		return k, nil, flags
-	}
+	k, v = visibleKeyValue(k, v, flags)
 	return k, v, flags
 }
 
@@ -83,9 +89,7 @@ func (c *Cursor) Last() (key []byte, value []byte) {
 	}
 
 	k, v, flags := c.keyValue()
-	if (flags & uint32(common.BucketLeafFlag)) != 0 {
-		return k, nil
-	}
+	k, v = visibleKeyValue(k, v, flags)
 	return k, v
 }
 
@@ -94,11 +98,16 @@ func (c *Cursor) Last() (key []byte, value []byte) {
 // The returned key and value are only valid for the life of the transaction.
 func (c *Cursor) Next() (key []byte, value []byte) {
 	common.Assert(c.bucket.tx.db != nil, "tx closed")
-	k, v, flags := c.next()
-	if (flags & uint32(common.BucketLeafFlag)) != 0 {
-		return k, nil
-	}
+	k, v, _ := c.next()
 	return k, v
+}
+
+// NextWithFlags is like Next but also returns the element flags.
+// Bucket elements still have a nil value; inspect flags to distinguish them
+// from ordinary keys with empty values.
+func (c *Cursor) NextWithFlags() (key []byte, value []byte, flags uint32) {
+	common.Assert(c.bucket.tx.db != nil, "tx closed")
+	return c.next()
 }
 
 // Prev moves the cursor to the previous item in the bucket and returns its key and value.
@@ -106,10 +115,7 @@ func (c *Cursor) Next() (key []byte, value []byte) {
 // The returned key and value are only valid for the life of the transaction.
 func (c *Cursor) Prev() (key []byte, value []byte) {
 	common.Assert(c.bucket.tx.db != nil, "tx closed")
-	k, v, flags := c.prev()
-	if (flags & uint32(common.BucketLeafFlag)) != 0 {
-		return k, nil
-	}
+	k, v, _ := c.prev()
 	return k, v
 }
 
@@ -127,16 +133,14 @@ func (c *Cursor) Seek(seek []byte) (key []byte, value []byte) {
 		k, v, flags = c.next()
 	}
 
-	if k == nil {
-		return nil, nil
-	} else if (flags & uint32(common.BucketLeafFlag)) != 0 {
-		return k, nil
-	}
+	k, v = visibleKeyValue(k, v, flags)
 	return k, v
 }
 
 // Delete removes the current key/value under the cursor from the bucket.
 // Delete fails if current key/value is a bucket or if the transaction is not writable.
+// After a successful Delete, calling Next advances to the deleted key's
+// successor without skipping an element, including across leaf pages.
 func (c *Cursor) Delete() error {
 	if c.bucket.tx.db == nil {
 		return errors.ErrTxClosed
@@ -149,7 +153,22 @@ func (c *Cursor) Delete() error {
 	if (flags & common.BucketLeafFlag) != 0 {
 		return errors.ErrIncompatibleValue
 	}
-	c.node().del(key)
+
+	ref := &c.stack[len(c.stack)-1]
+	index := ref.index
+	n := c.node()
+	countBeforeDelete := len(n.inodes)
+	n.del(key)
+
+	if len(n.inodes) != countBeforeDelete {
+		// Deleting from the mutable node shifts the successor into this index.
+		// Rewind one position so the following Next advances to the successor
+		// rather than skipping it. Use the mutable node consistently; its page
+		// can be stale after the node has been materialized.
+		ref.page = nil
+		ref.node = n
+		ref.index = index - 1
+	}
 
 	return nil
 }
@@ -242,7 +261,9 @@ func (c *Cursor) next() (key []byte, value []byte, flags uint32) {
 			continue
 		}
 
-		return c.keyValue()
+		k, v, flags := c.keyValue()
+		k, v = visibleKeyValue(k, v, flags)
+		return k, v, flags
 	}
 }
 
@@ -276,7 +297,9 @@ func (c *Cursor) prev() (key []byte, value []byte, flags uint32) {
 
 	// Move down the stack to find the last element of the last leaf under this branch.
 	c.last()
-	return c.keyValue()
+	k, v, flags := c.keyValue()
+	k, v = visibleKeyValue(k, v, flags)
+	return k, v, flags
 }
 
 // search recursively performs a binary search against a given page/node until it finds a given key.
@@ -371,7 +394,7 @@ func (c *Cursor) keyValue() ([]byte, []byte, uint32) {
 	ref := &c.stack[len(c.stack)-1]
 
 	// If the cursor is pointing to the end of page/node then return nil.
-	if ref.count() == 0 || ref.index >= ref.count() {
+	if ref.index < 0 || ref.count() == 0 || ref.index >= ref.count() {
 		return nil, nil, 0
 	}
 
@@ -384,6 +407,13 @@ func (c *Cursor) keyValue() ([]byte, []byte, uint32) {
 	// Or retrieve value from page.
 	elem := ref.page.LeafPageElement(uint16(ref.index))
 	return elem.Key(), elem.Value(), elem.Flags()
+}
+
+func visibleKeyValue(k, v []byte, flags uint32) ([]byte, []byte) {
+	if flags&BucketLeafFlag != 0 {
+		return k, nil
+	}
+	return k, v
 }
 
 // node returns the node that the cursor is currently positioned on.
