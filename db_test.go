@@ -1360,6 +1360,238 @@ func TestDB_Batch(t *testing.T) {
 	}
 }
 
+// TestDB_BatchRetry ensures that when one function in a batch fails, the
+// functions that already ran successfully are not executed a second time.
+// Only the failing function is retried (solo), while the rest of the batch is
+// re-run together without invoking the already-completed calls again.
+func TestDB_BatchRetry(t *testing.T) {
+	db := btesting.MustCreateDB(t)
+
+	if err := db.Update(func(tx *bolt.Tx) error {
+		if _, err := tx.CreateBucket([]byte("widgets")); err != nil {
+			t.Fatal(err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const n = 4
+	const failIndex = 1
+
+	// invocations counts how many times each function actually runs.
+	var invocations [n]int
+	var mu sync.Mutex
+
+	// errBoom is returned exactly once by the failing function.
+	errBoom := errors.New("boom")
+	var failedOnce bool
+
+	errCh := make(chan error, n)
+
+	db.MaxBatchSize = n
+	// Short but positive so all goroutines land in the same batch.
+	db.MaxBatchDelay = 50 * time.Millisecond
+
+	for i := 0; i < n; i++ {
+		go func(i int) {
+			errCh <- db.Batch(func(tx *bolt.Tx) error {
+				mu.Lock()
+				invocations[i]++
+				if i == failIndex && !failedOnce {
+					failedOnce = true
+					mu.Unlock()
+					return errBoom
+				}
+				mu.Unlock()
+				return tx.Bucket([]byte("widgets")).Put(u64tob(uint64(i)), []byte{})
+			})
+		}(i)
+	}
+
+	// Collect results. The failing call eventually succeeds on its solo retry.
+	for i := 0; i < n; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("call %d returned unexpected error: %v", i, err)
+		}
+	}
+
+	// Every successful call must have run exactly once; the failing call runs
+	// once in the batch and once more on its solo retry.
+	mu.Lock()
+	defer mu.Unlock()
+	for i := 0; i < n; i++ {
+		want := 1
+		if i == failIndex {
+			want = 2
+		}
+		if invocations[i] != want {
+			t.Fatalf("call %d invoked %d times, want %d", i, invocations[i], want)
+		}
+	}
+
+	// Every key must still be committed exactly once.
+	if err := db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte("widgets"))
+		for i := 0; i < n; i++ {
+			if v := b.Get(u64tob(uint64(i))); v == nil {
+				t.Errorf("key not found: %d", i)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDB_BatchRetryMultipleFailures ensures that several failing functions in
+// the same batch are each retried solo exactly once, while every successful
+// function still runs only a single time.
+func TestDB_BatchRetryMultipleFailures(t *testing.T) {
+	db := btesting.MustCreateDB(t)
+
+	if err := db.Update(func(tx *bolt.Tx) error {
+		if _, err := tx.CreateBucket([]byte("widgets")); err != nil {
+			t.Fatal(err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const n = 5
+	failIndexes := map[int]bool{1: true, 3: true}
+
+	var invocations [n]int
+	var failCount [n]int
+	var mu sync.Mutex
+
+	errBoom := errors.New("boom")
+	errCh := make(chan error, n)
+
+	db.MaxBatchSize = n
+	db.MaxBatchDelay = 50 * time.Millisecond
+
+	for i := 0; i < n; i++ {
+		go func(i int) {
+			errCh <- db.Batch(func(tx *bolt.Tx) error {
+				mu.Lock()
+				invocations[i]++
+				if failIndexes[i] && failCount[i] == 0 {
+					failCount[i]++
+					mu.Unlock()
+					return errBoom
+				}
+				mu.Unlock()
+				return tx.Bucket([]byte("widgets")).Put(u64tob(uint64(i)), []byte{})
+			})
+		}(i)
+	}
+
+	for i := 0; i < n; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("call %d returned unexpected error: %v", i, err)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for i := 0; i < n; i++ {
+		want := 1
+		if failIndexes[i] {
+			want = 2
+		}
+		if invocations[i] != want {
+			t.Fatalf("call %d invoked %d times, want %d", i, invocations[i], want)
+		}
+	}
+
+	if err := db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte("widgets"))
+		for i := 0; i < n; i++ {
+			if v := b.Get(u64tob(uint64(i))); v == nil {
+				t.Errorf("key not found: %d", i)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDB_BatchRetryLastCall fails the final call in the batch to verify the
+// successful prefix is committed once and only the trailing call is retried.
+func TestDB_BatchRetryLastCall(t *testing.T) {
+	db := btesting.MustCreateDB(t)
+
+	if err := db.Update(func(tx *bolt.Tx) error {
+		if _, err := tx.CreateBucket([]byte("widgets")); err != nil {
+			t.Fatal(err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	const n = 3
+	failIndex := n - 1
+
+	var invocations [n]int
+	var mu sync.Mutex
+	errBoom := errors.New("boom")
+	var failedOnce bool
+
+	errCh := make(chan error, n)
+	db.MaxBatchSize = n
+	db.MaxBatchDelay = 50 * time.Millisecond
+
+	for i := 0; i < n; i++ {
+		go func(i int) {
+			errCh <- db.Batch(func(tx *bolt.Tx) error {
+				mu.Lock()
+				invocations[i]++
+				if i == failIndex && !failedOnce {
+					failedOnce = true
+					mu.Unlock()
+					return errBoom
+				}
+				mu.Unlock()
+				return tx.Bucket([]byte("widgets")).Put(u64tob(uint64(i)), []byte{})
+			})
+		}(i)
+	}
+
+	for i := 0; i < n; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("call %d returned unexpected error: %v", i, err)
+		}
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	for i := 0; i < n; i++ {
+		want := 1
+		if i == failIndex {
+			want = 2
+		}
+		if invocations[i] != want {
+			t.Fatalf("call %d invoked %d times, want %d", i, invocations[i], want)
+		}
+	}
+
+	if err := db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte("widgets"))
+		for i := 0; i < n; i++ {
+			if v := b.Get(u64tob(uint64(i))); v == nil {
+				t.Errorf("key not found: %d", i)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDB_Batch_Panic(t *testing.T) {
 	db := btesting.MustCreateDB(t)
 

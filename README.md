@@ -222,10 +222,14 @@ Concurrent Batch calls are opportunistically combined into larger
 transactions. Batch is only useful when there are multiple goroutines
 calling it.
 
-The trade-off is that `Batch` can call the given
-function multiple times, if parts of the transaction fail. The
-function must be idempotent and side effects must take effect only
-after a successful return from `DB.Batch()`.
+If a function inside a batch returns an error, only that function is
+retried on its own; the functions that already completed successfully are
+committed together and are never invoked a second time, and the remaining
+functions continue as a batch. Side effects of the successful functions
+therefore run at most once. Because a function that fails can still be
+re-executed during its own solo retry, its side effects should stay
+idempotent until it has returned successfully, and side effects should take
+permanent effect only after a successful return from `DB.Batch()`.
 
 For example: don't display messages from inside the function, instead
 set variables in the enclosing scope:

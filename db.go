@@ -966,12 +966,16 @@ func (db *DB) View(fn func(*Tx) error) error {
 // 1. concurrent Batch calls can be combined into a single Bolt
 // transaction.
 //
-// 2. the function passed to Batch may be called multiple times,
-// regardless of whether it returns error or not.
+// 2. a function that returns an error is retried on its own, while the
+// remaining functions keep running together as a batch. A function that
+// already completed successfully inside a batch is never invoked again:
+// its work is committed as part of the batch before the batch moves on.
 //
-// This means that Batch function side effects must be idempotent and
-// take permanent effect only after a successful return is seen in
-// caller.
+// Only the function that returned an error may be executed a second time
+// (during its solo retry). Side effects of the successful functions in a
+// batch therefore run at most once; a function that itself fails can still
+// be retried, so its own side effects should remain idempotent until it has
+// returned successfully.
 //
 // The maximum batch size and delay can be adjusted with DB.MaxBatchSize
 // and DB.MaxBatchDelay, respectively.
@@ -1031,35 +1035,71 @@ func (b *batch) run() {
 	}
 	b.db.batchMu.Unlock()
 
-retry:
 	for len(b.calls) > 0 {
-		var failIdx = -1
-		err := b.db.Update(func(tx *Tx) error {
-			for i, c := range b.calls {
-				if err := safelyCall(c.fn, tx); err != nil {
-					failIdx = i
-					return err
-				}
+		tx, err := b.db.Begin(true)
+		if err != nil {
+			// Bolt could not start a write transaction; surface the internal
+			// error to every caller instead of spinning on retries.
+			for _, c := range b.calls {
+				c.err <- err
 			}
-			return nil
-		})
-
-		if failIdx >= 0 {
-			// take the failing transaction out of the batch. it's
-			// safe to shorten b.calls here because db.batch no longer
-			// points to us, and we hold the mutex anyway.
-			c := b.calls[failIdx]
-			b.calls[failIdx], b.calls = b.calls[len(b.calls)-1], b.calls[:len(b.calls)-1]
-			// tell the submitter re-run it solo, continue with the rest of the batch
-			c.err <- trySolo
-			continue retry
+			return
 		}
 
-		// pass success, or bolt internal errors, to all callers
-		for _, c := range b.calls {
-			c.err <- err
+		// Run calls in order until one fails. Calls before failIdx have
+		// completed successfully inside this transaction.
+		failIdx := -1
+		// Managed while user code runs, mirroring Update, so a call cannot
+		// commit or roll back the shared batch transaction itself.
+		tx.managed = true
+		for i, c := range b.calls {
+			if callErr := safelyCall(c.fn, tx); callErr != nil {
+				failIdx = i
+				break
+			}
 		}
-		break retry
+		tx.managed = false
+
+		if failIdx < 0 {
+			// Every call succeeded: commit once and notify the whole batch.
+			commitErr := tx.Commit()
+			for _, c := range b.calls {
+				c.err <- commitErr
+			}
+			return
+		}
+
+		// A call failed. Commit the prefix of calls that already succeeded so
+		// their side effects become durable without ever re-invoking them, then
+		// drop the failing call (retried solo) and continue with the remainder.
+		succeeded := b.calls[:failIdx]
+		failed := b.calls[failIdx]
+		remaining := b.calls[failIdx+1:]
+
+		commitErr := tx.Commit()
+		if commitErr != nil {
+			// A bolt internal error prevented the commit: nothing in this
+			// transaction took effect. Report it to every call that shared
+			// the transaction and stop, rather than re-invoking any of them.
+			// Only the call that returned its own error is retried solo.
+			for _, c := range succeeded {
+				c.err <- commitErr
+			}
+			for _, c := range remaining {
+				c.err <- commitErr
+			}
+			failed.err <- trySolo
+			return
+		}
+
+		// Prefix is durably committed; its functions must never run again.
+		for _, c := range succeeded {
+			c.err <- nil
+		}
+		// Tell the submitter to re-run the failing call solo; this never blocks
+		// the batch because its channel is buffered.
+		failed.err <- trySolo
+		b.calls = remaining
 	}
 }
 
