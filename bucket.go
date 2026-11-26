@@ -55,6 +55,7 @@ type Bucket struct {
 	page     *common.Page          // inline page reference
 	rootNode *node                 // materialized node for the root page.
 	nodes    map[common.Pgid]*node // node cache
+	revision uint64                // incremented when an in-memory entry is deleted
 
 	// Sets the threshold for filling nodes when they split. By default,
 	// the bucket will fill to 50% but it can be useful to increase this
@@ -653,16 +654,38 @@ func (b *Bucket) NextSequence() (uint64, error) {
 // ForEach executes a function for each key/value pair in a bucket.
 // Because ForEach uses a Cursor, the iteration over keys is in lexicographical order.
 // If the provided function returns an error then the iteration is stopped and
-// the error is returned to the caller. The provided function must not modify
-// the bucket; this will result in undefined behavior.
+// the error is returned to the caller.
+//
+// The function may delete entries, including the current key via Bucket.Delete.
+// After a deletion, ForEach re-anchors from a private copy of the current key
+// and continues with the successor without repeating or skipping entries.
 func (b *Bucket) ForEach(fn func(k, v []byte) error) error {
 	if b.tx.db == nil {
 		return errors.ErrTxClosed
 	}
 	c := b.Cursor()
-	for k, v := c.First(); k != nil; k, v = c.Next() {
+	k, v := c.First()
+	var anchor []byte
+	writable := b.Writable()
+	for k != nil {
+		if writable {
+			anchor = append(anchor[:0], k...)
+		}
+		revision := b.revision
 		if err := fn(k, v); err != nil {
 			return err
+		}
+
+		if revision != b.revision {
+			// The callback deleted the current key, possibly through Bucket.Delete
+			// using another cursor. Re-anchor before continuing so the outer cursor
+			// never advances from a shifted or stale in-memory node.
+			k, v = c.Seek(anchor)
+			if bytes.Equal(k, anchor) {
+				k, v = c.Next()
+			}
+		} else {
+			k, v = c.Next()
 		}
 	}
 	return nil
@@ -673,12 +696,38 @@ func (b *Bucket) ForEachBucket(fn func(k []byte) error) error {
 		return errors.ErrTxClosed
 	}
 	c := b.Cursor()
-	for k, _, flags := c.first(); k != nil; k, _, flags = c.next() {
+	k, _, flags := c.first()
+	var anchor []byte
+	writable := b.Writable()
+	for k != nil {
 		if flags&common.BucketLeafFlag != 0 {
+			if writable {
+				anchor = append(anchor[:0], k...)
+			}
+			revision := b.revision
 			if err := fn(k); err != nil {
 				return err
 			}
+
+			if revision != b.revision {
+				// DeleteBucket removes the entry through a different cursor and
+				// can free the child bucket. Re-seek the parent cursor rather than
+				// advancing an index that may have shifted.
+				var nextFlags uint32
+				k, _, nextFlags = c.seek(anchor)
+				if ref := &c.stack[len(c.stack)-1]; ref.index >= ref.count() {
+					k, _, nextFlags = c.next()
+				}
+				if bytes.Equal(k, anchor) {
+					k, _, nextFlags = c.next()
+				}
+				flags = nextFlags
+			} else {
+				k, _, flags = c.next()
+			}
+			continue
 		}
+		k, _, flags = c.next()
 	}
 	return nil
 }

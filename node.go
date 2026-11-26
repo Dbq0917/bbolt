@@ -156,6 +156,9 @@ func (n *node) del(key []byte) {
 
 	// Mark the node as needing rebalancing.
 	n.unbalanced = true
+	if n.bucket != nil {
+		n.bucket.revision++
+	}
 }
 
 // read initializes the node from a page.

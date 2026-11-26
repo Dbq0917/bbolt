@@ -16,12 +16,21 @@ import (
 //
 // Keys and values returned from the cursor are only valid for the life of the transaction.
 //
-// Changing data while traversing with a cursor may cause it to be invalidated
-// and return unexpected keys and/or values. You must reposition your cursor
-// after mutating data.
+// Deleting the current key is safe during forward iteration. After Delete,
+// the next Next call returns the successor without repeating or skipping it.
+// Next also re-anchors if the key is removed through Bucket.Delete or if an
+// in-memory node is rebalanced. Other mutations should still be followed by an
+// explicit Seek when exact cursor positioning is required.
 type Cursor struct {
 	bucket *Bucket
 	stack  []elemRef
+
+	// lastKey and revision allow Next to recover when another cursor mutates
+	// the bucket between positioning calls.
+	lastKey         []byte
+	keyBuf          []byte
+	revision        uint64
+	positionDeleted bool
 }
 
 // Bucket returns the bucket that this cursor was created from.
@@ -35,6 +44,7 @@ func (c *Cursor) Bucket() *Bucket {
 func (c *Cursor) First() (key []byte, value []byte) {
 	common.Assert(c.bucket.tx.db != nil, "tx closed")
 	k, v, flags := c.first()
+	c.setPosition(k)
 	if (flags & uint32(common.BucketLeafFlag)) != 0 {
 		return k, nil
 	}
@@ -79,10 +89,12 @@ func (c *Cursor) Last() (key []byte, value []byte) {
 	}
 
 	if len(c.stack) == 0 {
+		c.setPosition(nil)
 		return nil, nil
 	}
 
 	k, v, flags := c.keyValue()
+	c.setPosition(k)
 	if (flags & uint32(common.BucketLeafFlag)) != 0 {
 		return k, nil
 	}
@@ -94,7 +106,20 @@ func (c *Cursor) Last() (key []byte, value []byte) {
 // The returned key and value are only valid for the life of the transaction.
 func (c *Cursor) Next() (key []byte, value []byte) {
 	common.Assert(c.bucket.tx.db != nil, "tx closed")
+	if k, v, flags, ok := c.nextAfterDelete(); ok {
+		if (flags & uint32(common.BucketLeafFlag)) != 0 {
+			return k, nil
+		}
+		return k, v
+	}
+	if handled, k, v, flags := c.reanchorAfterMutation(); handled {
+		if (flags & uint32(common.BucketLeafFlag)) != 0 {
+			return k, nil
+		}
+		return k, v
+	}
 	k, v, flags := c.next()
+	c.notePosition(k)
 	if (flags & uint32(common.BucketLeafFlag)) != 0 {
 		return k, nil
 	}
@@ -106,7 +131,9 @@ func (c *Cursor) Next() (key []byte, value []byte) {
 // The returned key and value are only valid for the life of the transaction.
 func (c *Cursor) Prev() (key []byte, value []byte) {
 	common.Assert(c.bucket.tx.db != nil, "tx closed")
+	c.positionDeleted = false
 	k, v, flags := c.prev()
+	c.notePosition(k)
 	if (flags & uint32(common.BucketLeafFlag)) != 0 {
 		return k, nil
 	}
@@ -126,6 +153,7 @@ func (c *Cursor) Seek(seek []byte) (key []byte, value []byte) {
 	if ref := &c.stack[len(c.stack)-1]; ref.index >= ref.count() {
 		k, v, flags = c.next()
 	}
+	c.setPosition(k)
 
 	if k == nil {
 		return nil, nil
@@ -137,6 +165,9 @@ func (c *Cursor) Seek(seek []byte) (key []byte, value []byte) {
 
 // Delete removes the current key/value under the cursor from the bucket.
 // Delete fails if current key/value is a bucket or if the transaction is not writable.
+//
+// The cursor remains valid for forward iteration: calling Next after Delete
+// returns the key immediately following the deleted entry.
 func (c *Cursor) Delete() error {
 	if c.bucket.tx.db == nil {
 		return errors.ErrTxClosed
@@ -149,9 +180,104 @@ func (c *Cursor) Delete() error {
 	if (flags & common.BucketLeafFlag) != 0 {
 		return errors.ErrIncompatibleValue
 	}
-	c.node().del(key)
+
+	n := c.node()
+	revisionBefore := c.bucket.revision
+	n.del(key)
+	if c.bucket.revision == revisionBefore {
+		return nil
+	}
+
+	// node.del shifts the successor into the deleted index. Keep the stack on
+	// the mutable node; the next forward call consumes that successor without
+	// advancing again, while Prev can rewind from the same index.
+	ref := &c.stack[len(c.stack)-1]
+	ref.node = n
+	ref.page = nil
+	c.positionDeleted = true
+
+	// Keep a private anchor and observe the new revision so a later structural
+	// change (including rebalancing) can reposition the cursor safely.
+	c.keyBuf = append(c.keyBuf[:0], key...)
+	c.lastKey = c.keyBuf
+	c.revision = c.bucket.revision
 
 	return nil
+}
+
+func (c *Cursor) setPosition(key []byte) {
+	c.positionDeleted = false
+	if key != nil && c.bucket != nil && c.bucket.tx != nil && c.bucket.tx.writable {
+		c.keyBuf = append(c.keyBuf[:0], key...)
+		c.lastKey = c.keyBuf
+	} else {
+		c.lastKey = key
+	}
+	if c.bucket != nil {
+		c.revision = c.bucket.revision
+	}
+}
+
+func (c *Cursor) notePosition(key []byte) {
+	if key != nil {
+		c.setPosition(key)
+		return
+	}
+	if c.bucket != nil {
+		c.revision = c.bucket.revision
+	}
+}
+
+// nextAfterDelete consumes the successor shifted into the deleted position.
+// It returns ok=false when ordinary forward advancement/re-anchoring should run.
+func (c *Cursor) nextAfterDelete() (key []byte, value []byte, flags uint32, ok bool) {
+	if !c.positionDeleted {
+		return nil, nil, 0, false
+	}
+	c.positionDeleted = false
+
+	// Another structural deletion (for example a rebalance/merge) happened after
+	// Cursor.Delete. Let revision-based re-anchoring find the successor safely.
+	if c.bucket.revision != c.revision {
+		return nil, nil, 0, false
+	}
+
+	ref := &c.stack[len(c.stack)-1]
+	if ref.index >= 0 && ref.index < ref.count() {
+		k, v, flags := c.keyValue()
+		c.notePosition(k)
+		return k, v, flags, true
+	}
+
+	k, v, flags := c.next()
+	c.notePosition(k)
+	return k, v, flags, true
+}
+
+// reanchorAfterMutation repositions a forward cursor after a deletion performed
+// through another cursor. It returns handled=false when ordinary stack advancement
+// should be used.
+func (c *Cursor) reanchorAfterMutation() (handled bool, key []byte, value []byte, flags uint32) {
+	if c.bucket == nil || c.bucket.revision == c.revision || c.lastKey == nil {
+		return false, nil, nil, 0
+	}
+
+	anchor := c.lastKey
+	k, v, flags := c.seek(anchor)
+	if ref := &c.stack[len(c.stack)-1]; ref.index >= ref.count() {
+		k, v, flags = c.next()
+	}
+
+	// If the anchor still exists, leave the cursor on it and let Next's normal
+	// advancement move to its successor. Otherwise Seek has already landed on
+	// the successor and that result is the next item to return.
+	if bytes.Equal(k, anchor) {
+		c.revision = c.bucket.revision
+		return false, nil, nil, 0
+	}
+
+	c.notePosition(k)
+	return true, k, v, flags
 }
 
 // seek moves the cursor to a given key and returns it.
